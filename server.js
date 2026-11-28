@@ -7,7 +7,7 @@ import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { getManifest } from './manifest.js';
 
-const BUILD = '2026-11-29-extract';   // shown in the log and on the status page, to confirm which version is deployed
+const BUILD = '2026-11-29-clean';   // shown in the log and on the status page, to confirm which version is deployed
 console.log(`[AISUBS] Build ${BUILD}`);
 const app = express();
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -1637,7 +1637,40 @@ function decodeText(buffer) {
 // ----------------------------------------------------
 // Universal Cue Parser
 // ----------------------------------------------------
+// >>> SDH
+// Sound descriptions like [music], (coughs) or [telefoon gaat over] are removed from EVERY subtitle before it is shown or translated
+// (uploads, Whisper, OpenSubtitles, SubDL, SubSource). That keeps the screen clean and saves translation cost.
+// Only square brackets anywhere, and round brackets at the START of a line or after a full stop at the END, are touched, so a normal
+// aside in the middle of a sentence stays. Set the environment variable KEEP_SOUND_DESCRIPTIONS=1 on Render to switch this off.
+const KEEP_SOUND_DESCRIPTIONS = process.env.KEEP_SOUND_DESCRIPTIONS === '1';
+function stripSoundDescriptions(text) {
+  const kept = [];
+  for (const line of String(text).split('\n')) {
+    let l = line.trim(), prev;
+    do {
+      prev = l;
+      l = l.replace(/\[[^\]\n]{0,80}\]/g, ' ')                       // [music] anywhere
+           .replace(/^[-\u2013\u2014]?\s*\([^)\n]{0,60}\)\s*/, '')     // (coughs) at the start of a line
+           .replace(/([.!?\u2026])\s*\([^)\n]{0,40}\)\s*$/, '$1')      // ... (laughs) at the end of a line
+           .replace(/\s{2,}/g, ' ').trim();
+    } while (l !== prev);
+    if (!l || /^[-\u2013\u2014\u266A\s]*$/.test(l)) continue;           // nothing left, or only dashes and music notes
+    kept.push(l);
+  }
+  if (kept.length === 1) kept[0] = kept[0].replace(/^[-\u2013\u2014]\s*/, '');   // a lone "- Hello" no longer needs its dash
+  return kept.join('\n');
+}
+// <<< SDH
+
 function parseSubtitleCues(raw) {
+  const cues = parseSubtitleCuesRaw(raw);
+  if (KEEP_SOUND_DESCRIPTIONS) return cues;
+  const out = [];
+  for (const c of cues) { const t = stripSoundDescriptions(c.text); if (t) out.push({ ...c, text: t }); }
+  return out.length >= 3 || cues.length < 3 ? out : cues;      // a file that is almost all descriptions is left as it was, not emptied
+}
+
+function parseSubtitleCuesRaw(raw) {
   const clean = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/^\uFEFF/, '');
   const cues = [];
 
