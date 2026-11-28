@@ -7,7 +7,7 @@ import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { getManifest } from './manifest.js';
 
-const BUILD = '2026-11-29-clean';   // shown in the log and on the status page, to confirm which version is deployed
+const BUILD = '2026-11-29-counts';   // shown in the log and on the status page, to confirm which version is deployed
 console.log(`[AISUBS] Build ${BUILD}`);
 const app = express();
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -253,9 +253,11 @@ app.post('/api/uploads', async (req, res) => {
       });
     }
 
-    let cues;
+    let cues, rawCount;
     try {
-      cues = parseSubtitleCues(decompressSubtitleBuffer(bytes, S && E ? { season: S, episode: E } : null));
+      const rawText = decompressSubtitleBuffer(bytes, S && E ? { season: S, episode: E } : null);
+      cues = parseSubtitleCues(rawText);
+      rawCount = parseSubtitleCuesRaw(rawText).length;      // before the sound descriptions were removed
     } catch (e) {
       return res.status(400).json({ error: `Could not read that file: ${e.message}` });
     }
@@ -264,12 +266,12 @@ app.post('/api/uploads', async (req, res) => {
     const cleanName = String(name || 'subtitle').replace(/[\r\n<>:"|?*\\/]/g, ' ').trim().slice(0, 120) || 'subtitle';
     const rec = {
       id: crypto.randomBytes(6).toString('hex'), name: cleanName, title: info ? info.name : null, imdb: tt, season: S, episode: E,
-      mode, bytes, cues: cues.length, createdAt: Date.now(), status: 'manual', error: null
+      mode, bytes, cues: cues.length, removed: Math.max(0, rawCount - cues.length), createdAt: Date.now(), status: 'manual', error: null
     };
     for (const [k, u] of [...uploads]) if (uploadKey(u) === uploadKey(rec) && u.mode === mode) forgetUpload(k);   // newer replaces older
     uploads.set(rec.id, rec);
     while (uploads.size > MAX_UPLOADS) forgetUpload(uploads.keys().next().value);
-    console.log(`[AISUBS] Subtitle uploaded for ${uploadKey(rec)}${rec.title ? ` (${rec.title})` : ''}: ${mode}, ${cues.length} lines.`);
+    console.log(`[AISUBS] Subtitle uploaded for ${uploadKey(rec)}${rec.title ? ` (${rec.title})` : ''}: ${mode}, ${cues.length} lines (${rec.removed} sound descriptions removed).`);
 
     if (mode === 'native') {
       rec.status = 'ready';                                           // used as it is: nothing to translate
@@ -278,7 +280,7 @@ app.post('/api/uploads', async (req, res) => {
       if ((config.apiKey || ENV_GEMINI_KEY) && config.provider !== 'free') pretranslateUpload(rec, config);   // runs in the background
     }
     persistUpload(rec);
-    res.json({ id: rec.id, name: rec.name, title: rec.title, cues: rec.cues, status: rec.status });
+    res.json({ id: rec.id, name: rec.name, title: rec.title, cues: rec.cues, removed: rec.removed, status: rec.status });
   } catch (e) {
     res.status(500).json({ error: e.message });
   }
