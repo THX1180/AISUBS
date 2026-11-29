@@ -7,7 +7,7 @@ import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { getManifest } from './manifest.js';
 
-const BUILD = '2026-11-29-extract';   // shown in the log and on the status page, to confirm which version is deployed
+const BUILD = '2026-11-29-counts';   // shown in the log and on the status page, to confirm which version is deployed
 console.log(`[AISUBS] Build ${BUILD}`);
 const app = express();
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -253,9 +253,11 @@ app.post('/api/uploads', async (req, res) => {
       });
     }
 
-    let cues;
+    let cues, rawCount;
     try {
-      cues = parseSubtitleCues(decompressSubtitleBuffer(bytes, S && E ? { season: S, episode: E } : null));
+      const rawText = decompressSubtitleBuffer(bytes, S && E ? { season: S, episode: E } : null);
+      cues = parseSubtitleCues(rawText);
+      rawCount = parseSubtitleCuesRaw(rawText).length;      // before the sound descriptions were removed
     } catch (e) {
       return res.status(400).json({ error: `Could not read that file: ${e.message}` });
     }
@@ -264,12 +266,12 @@ app.post('/api/uploads', async (req, res) => {
     const cleanName = String(name || 'subtitle').replace(/[\r\n<>:"|?*\\/]/g, ' ').trim().slice(0, 120) || 'subtitle';
     const rec = {
       id: crypto.randomBytes(6).toString('hex'), name: cleanName, title: info ? info.name : null, imdb: tt, season: S, episode: E,
-      mode, bytes, cues: cues.length, createdAt: Date.now(), status: 'manual', error: null
+      mode, bytes, cues: cues.length, removed: Math.max(0, rawCount - cues.length), createdAt: Date.now(), status: 'manual', error: null
     };
     for (const [k, u] of [...uploads]) if (uploadKey(u) === uploadKey(rec) && u.mode === mode) forgetUpload(k);   // newer replaces older
     uploads.set(rec.id, rec);
     while (uploads.size > MAX_UPLOADS) forgetUpload(uploads.keys().next().value);
-    console.log(`[AISUBS] Subtitle uploaded for ${uploadKey(rec)}${rec.title ? ` (${rec.title})` : ''}: ${mode}, ${cues.length} lines.`);
+    console.log(`[AISUBS] Subtitle uploaded for ${uploadKey(rec)}${rec.title ? ` (${rec.title})` : ''}: ${mode}, ${cues.length} lines (${rec.removed} sound descriptions removed).`);
 
     if (mode === 'native') {
       rec.status = 'ready';                                           // used as it is: nothing to translate
@@ -278,7 +280,7 @@ app.post('/api/uploads', async (req, res) => {
       if ((config.apiKey || ENV_GEMINI_KEY) && config.provider !== 'free') pretranslateUpload(rec, config);   // runs in the background
     }
     persistUpload(rec);
-    res.json({ id: rec.id, name: rec.name, title: rec.title, cues: rec.cues, status: rec.status });
+    res.json({ id: rec.id, name: rec.name, title: rec.title, cues: rec.cues, removed: rec.removed, status: rec.status });
   } catch (e) {
     res.status(500).json({ error: e.message });
   }
@@ -1637,7 +1639,40 @@ function decodeText(buffer) {
 // ----------------------------------------------------
 // Universal Cue Parser
 // ----------------------------------------------------
+// >>> SDH
+// Sound descriptions like [music], (coughs) or [telefoon gaat over] are removed from EVERY subtitle before it is shown or translated
+// (uploads, Whisper, OpenSubtitles, SubDL, SubSource). That keeps the screen clean and saves translation cost.
+// Only square brackets anywhere, and round brackets at the START of a line or after a full stop at the END, are touched, so a normal
+// aside in the middle of a sentence stays. Set the environment variable KEEP_SOUND_DESCRIPTIONS=1 on Render to switch this off.
+const KEEP_SOUND_DESCRIPTIONS = process.env.KEEP_SOUND_DESCRIPTIONS === '1';
+function stripSoundDescriptions(text) {
+  const kept = [];
+  for (const line of String(text).split('\n')) {
+    let l = line.trim(), prev;
+    do {
+      prev = l;
+      l = l.replace(/\[[^\]\n]{0,80}\]/g, ' ')                       // [music] anywhere
+           .replace(/^[-\u2013\u2014]?\s*\([^)\n]{0,60}\)\s*/, '')     // (coughs) at the start of a line
+           .replace(/([.!?\u2026])\s*\([^)\n]{0,40}\)\s*$/, '$1')      // ... (laughs) at the end of a line
+           .replace(/\s{2,}/g, ' ').trim();
+    } while (l !== prev);
+    if (!l || /^[-\u2013\u2014\u266A\s]*$/.test(l)) continue;           // nothing left, or only dashes and music notes
+    kept.push(l);
+  }
+  if (kept.length === 1) kept[0] = kept[0].replace(/^[-\u2013\u2014]\s*/, '');   // a lone "- Hello" no longer needs its dash
+  return kept.join('\n');
+}
+// <<< SDH
+
 function parseSubtitleCues(raw) {
+  const cues = parseSubtitleCuesRaw(raw);
+  if (KEEP_SOUND_DESCRIPTIONS) return cues;
+  const out = [];
+  for (const c of cues) { const t = stripSoundDescriptions(c.text); if (t) out.push({ ...c, text: t }); }
+  return out.length >= 3 || cues.length < 3 ? out : cues;      // a file that is almost all descriptions is left as it was, not emptied
+}
+
+function parseSubtitleCuesRaw(raw) {
   const clean = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/^\uFEFF/, '');
   const cues = [];
 
